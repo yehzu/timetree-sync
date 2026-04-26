@@ -1,0 +1,12 @@
+{
+  "mappings": [
+    {
+      "timetree_code": "REPLACE_ME_FAMILY_CODE",
+      "google_calendar": "TimeTree - Family"
+    },
+    {
+      "timetree_code": "REPLACE_ME_WORK_CODE",
+      "google_calendar": "TimeTree - Work"
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template — periodic TimeTree → Google Calendar sync on macOS.
+
+  To install:
+    1. Edit the paths marked __EDIT__ below to match your machine.
+    2. cp scripts/com.timetree-sync.plist ~/Library/LaunchAgents/
+    3. launchctl load -w ~/Library/LaunchAgents/com.timetree-sync.plist
+
+  To check it's running:
+    launchctl list | grep timetree-sync
+    tail -f /tmp/timetree-sync.log
+
+  To stop:
+    launchctl unload -w ~/Library/LaunchAgents/com.timetree-sync.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.timetree-sync</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- __EDIT__ Absolute path to the Python interpreter inside this project's venv -->
+        <string>/Users/__YOU__/github/timetree-sync/.venv/bin/python</string>
+        <string>-m</string>
+        <string>timetree_sync</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <!-- __EDIT__ Absolute path to the project (so .env is picked up) -->
+    <string>/Users/__YOU__/github/timetree-sync</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin</string>
+    </dict>
+
+    <!-- Run every 15 minutes. Adjust StartInterval (seconds) as needed. -->
+    <key>StartInterval</key>
+    <integer>900</integer>
+
+    <!-- Also run once at load time. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/timetree-sync.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/timetree-sync.log</string>
+</dict>
+</plist>
