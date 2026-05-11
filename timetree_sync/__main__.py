@@ -10,7 +10,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import socket
 import sys
+
+# Bound every blocking HTTP/socket call. httplib2 (Google API client) and
+# requests-based TimeTree calls otherwise inherit no timeout, so a stalled
+# TCP connection (e.g. CLOSE_WAIT) can hang the launchd-managed sync forever.
+socket.setdefaulttimeout(120)
 
 from timetree_sync.config import load_config
 from timetree_sync.mappings import example_config, load_mappings
