@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import signal
 import socket
 import sys
 
@@ -18,10 +20,56 @@ import sys
 # TCP connection (e.g. CLOSE_WAIT) can hang the launchd-managed sync forever.
 socket.setdefaulttimeout(120)
 
+# Hard wall-clock backstop. socket.setdefaulttimeout above is necessary but NOT
+# sufficient: an ESTABLISHED-but-dead TLS connection to Google can block a read
+# below the socket-timeout layer, so the per-call timeout never fires. (Observed:
+# a launchd run wedged for 6.5 days on two ESTABLISHED :443 sockets — because
+# launchd won't start a new instance while the old one lives, the 15-min schedule
+# stayed dead the whole time.) SIGALRM guarantees the run can't outlive this
+# limit; it aborts non-zero and the next StartInterval restarts cleanly.
+_WATCHDOG_DEFAULT_SECONDS = 1200
+
 from timetree_sync.config import load_config
 from timetree_sync.mappings import example_config, load_mappings
 from timetree_sync.sync import run_refresh_colors, run_sync
 from timetree_sync.timetree import TimeTreeSession
+
+
+class WatchdogTimeout(Exception):
+    """Raised by the SIGALRM handler when a run exceeds its wall-clock limit."""
+
+
+def _install_watchdog(seconds: int) -> None:
+    """Arm a SIGALRM that aborts the process if the run exceeds `seconds`.
+
+    No-op where SIGALRM is unavailable (non-POSIX). On POSIX, the alarm
+    interrupts even a blocked socket read: SIGALRM hits the syscall (EINTR),
+    Python runs the handler, and because the handler raises, PEP 475 propagates
+    the exception instead of retrying the read — unwedging a dead connection.
+    """
+    if seconds <= 0 or not hasattr(signal, "SIGALRM"):
+        return
+
+    def _handler(signum, frame):
+        raise WatchdogTimeout(f"sync exceeded {seconds}s wall-clock limit; aborting")
+
+    signal.signal(signal.SIGALRM, _handler)
+    signal.alarm(seconds)
+
+
+def _watchdog_seconds() -> int:
+    raw = os.environ.get("TIMETREE_SYNC_WATCHDOG_SECONDS")
+    if not raw:
+        return _WATCHDOG_DEFAULT_SECONDS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logging.warning(
+            "Invalid TIMETREE_SYNC_WATCHDOG_SECONDS=%r; using default %ds.",
+            raw,
+            _WATCHDOG_DEFAULT_SECONDS,
+        )
+        return _WATCHDOG_DEFAULT_SECONDS
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -145,17 +193,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(_normalize_argv(raw))
     _configure_logging(args.verbose)
 
+    _install_watchdog(_watchdog_seconds())
+
     try:
         if args.command == "list":
             return _cmd_list(args.verbose)
         if args.command == "refresh-colors":
             return _cmd_refresh_colors(args)
         return _cmd_sync(args)
+    except WatchdogTimeout as exc:
+        # Exit 124 (matching coreutils `timeout`) so a wedged run is greppable
+        # in the log and distinct from ordinary failures. launchd restarts it.
+        logging.error("Watchdog: %s", exc)
+        return 124
     except Exception as exc:
         logging.error("%s", exc)
         if args.verbose:
             raise
         return 1
+    finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.alarm(0)
 
 
 if __name__ == "__main__":
