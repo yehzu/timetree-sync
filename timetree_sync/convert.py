@@ -18,7 +18,9 @@ from timetree_sync.gcal import SOURCE_MARKER
 # Versions:
 #   "2" — EXDATE injection on masters with overrides; overrides drop `recurrence`.
 #   "3" — EXDATE format fixed for all-day masters (VALUE=DATE instead of TZID time).
-BODY_SCHEMA_VERSION = "3"
+#   "4" — All-day end_at treated as inclusive last-day midnight (+1 day for Google's
+#         exclusive end.date), fixing multi-day all-day events losing their last day.
+BODY_SCHEMA_VERSION = "4"
 
 
 def _ms_to_datetime(ms: int) -> datetime:
@@ -113,17 +115,17 @@ def to_google_event(
 
     if ev.all_day:
         # Google all-day uses inclusive start, exclusive end (YYYY-MM-DD).
-        # TimeTree's end_at is already exclusive (next-day midnight) for all-day events.
-        start_date = _format_date_in_tz(ev.start_at, ev.start_timezone or "UTC")
-        end_date = _format_date_in_tz(ev.end_at, ev.end_timezone or ev.start_timezone or "UTC")
-        if end_date <= start_date:
-            # Defensive: TimeTree occasionally encodes single-day all-day as start==end.
-            from datetime import date
+        # TimeTree's all-day end_at is the INCLUSIVE last-day midnight (a single-day
+        # event has start_at == end_at), so advance one day to get Google's exclusive
+        # end. Without this, multi-day all-day events lose their final day.
+        from datetime import date
 
-            d = date.fromisoformat(start_date)
-            end_date = (d + timedelta(days=1)).isoformat()
+        start_date = _format_date_in_tz(ev.start_at, ev.start_timezone or "UTC")
+        end_incl = _format_date_in_tz(ev.end_at, ev.end_timezone or ev.start_timezone or "UTC")
+        # Guard against malformed events where end_at predates start_at.
+        last_day = date.fromisoformat(max(end_incl, start_date))
         body["start"] = {"date": start_date}
-        body["end"] = {"date": end_date}
+        body["end"] = {"date": (last_day + timedelta(days=1)).isoformat()}
     else:
         start_tz = ev.start_timezone or "UTC"
         end_tz = ev.end_timezone or start_tz
