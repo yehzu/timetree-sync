@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
-from timetree_exporter.api.auth import login
+import requests
+from timetree_exporter.api import auth as _auth
+from timetree_exporter.api.const import API_BASEURI, API_USER_AGENT
 from timetree_exporter.api.calendar import TimeTreeCalendar
 from timetree_exporter.event import (
     TimeTreeEvent,
@@ -14,6 +19,78 @@ from timetree_exporter.event import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+DEVICE_ID_PATH = Path(
+    os.environ.get("TIMETREE_DEVICE_ID_PATH", "~/.config/timetree-sync/device-id")
+).expanduser()
+
+
+def _device_id() -> str:
+    """One device id per machine, kept on disk.
+
+    timetree-exporter's login() sends a fresh random uuid on every call, so each
+    15-minute run signs in as a new device and TimeTree emails a "new sign-in"
+    notice every time. Reusing one id makes every run the same device.
+    """
+    try:
+        existing = DEVICE_ID_PATH.read_text().strip()
+        if existing:
+            return existing
+    except FileNotFoundError:
+        pass
+    new_id = uuid.uuid4().hex
+    DEVICE_ID_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DEVICE_ID_PATH.write_text(new_id + "\n")
+    return new_id
+
+
+SESSION_PATH = Path(
+    os.environ.get("TIMETREE_SESSION_PATH", "~/.config/timetree-sync/session")
+).expanduser()
+
+
+def _load_session() -> str | None:
+    """The session id saved by an earlier run, if there is one."""
+    try:
+        return SESSION_PATH.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _save_session(session_id: str) -> None:
+    """Keep the session id for the next run. It is a credential: owner-only."""
+    SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(SESSION_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(session_id + "\n")
+    os.chmod(SESSION_PATH, 0o600)
+
+
+def _forget_session() -> None:
+    try:
+        SESSION_PATH.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def login(email: str, password: str) -> str | None:
+    """Same request as timetree_exporter.api.auth.login, with a stable device id."""
+    response = requests.put(
+        f"{API_BASEURI}/auth/email/signin",
+        json={"uid": email, "password": password, "uuid": _device_id()},
+        headers={"Content-Type": "application/json", "X-Timetreea": API_USER_AGENT},
+        timeout=10,
+    )
+    if response.status_code != 200:
+        logger.error("Login failed: %s", response.text)
+        code = _auth._extract_error_code(response)
+        if code == -702:
+            raise _auth.InvalidCredentialsError("Wrong email or password")
+        if code == -495:
+            raise _auth.RateLimitAuthenticationError("Rate limited, please try again later")
+        raise _auth.AuthenticationError("Login failed")
+    return response.cookies.get("_session_id")
 
 
 @dataclass
@@ -34,17 +111,38 @@ class TimeTreeSession:
     """One TimeTree login, reusable for multiple calendar fetches."""
 
     def __init__(self, email: str, password: str):
+        """Reuse the saved session when it still works; sign in only when it does not.
+
+        Signing in on every 15-minute run is about 96 sign-ins a day, and TimeTree
+        has answered that with multi-day login refusals (error -496). A saved
+        session is tried first, and one metadata request tells whether it is alive.
+        """
+        self._metadata_cache: list[dict] | None = None
+        saved = _load_session()
+        if saved:
+            api = TimeTreeCalendar(saved)
+            try:
+                self._metadata_cache = self._active(api.get_metadata())
+                self._api = api
+                logger.info("TimeTree: reused saved session")
+                return
+            except requests.exceptions.HTTPError:
+                logger.info("TimeTree: saved session no longer works, signing in")
+                _forget_session()
+
         session_id = login(email, password)
         if not session_id:
             raise RuntimeError("TimeTree login returned no session id.")
+        _save_session(session_id)
         self._api = TimeTreeCalendar(session_id)
-        self._metadata_cache: list[dict] | None = None
+
+    @staticmethod
+    def _active(meta: list[dict]) -> list[dict]:
+        return [m for m in meta if m.get("deactivated_at") is None]
 
     def _metadata(self) -> list[dict]:
         if self._metadata_cache is None:
-            self._metadata_cache = [
-                m for m in self._api.get_metadata() if m.get("deactivated_at") is None
-            ]
+            self._metadata_cache = self._active(self._api.get_metadata())
         return self._metadata_cache
 
     def list_calendars(self) -> list[CalendarInfo]:
